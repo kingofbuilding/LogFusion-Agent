@@ -14,6 +14,7 @@ if str(ROOT) not in sys.path:
 from src.agent import EventStore, InvestigationAgent
 from src.agent.adapters import upstream_detector, upstream_retriever
 from src.agent.planner import LLMPlanner
+from src.agent.profiles import DEFAULT_PROFILE, PROFILES
 from src.agent.judgment import LLMJudgment
 from src.agent.demo import SimulatedJudgment
 from src.agent.tools import InvestigationTools
@@ -22,23 +23,29 @@ from src.agent.tools import InvestigationTools
 def render_agent_workbench():
     st.title("LogFusion-Agent")
     st.subheader("证据驱动的安全日志调查智能体")
-    st.caption("第一版聚焦 SSH 集中失败 → 后续成功登录 → 账户活动核查。支持合成演示和自有日志。")
+    st.caption("检查认证失败、后续成功登录与账户活动。可运行 SSH 演示，也可调查自己的认证日志。")
     source = st.radio("日志来源", ["合成 SSH 演示", "上传日志"], horizontal=True, key="agent_source")
+    profile = DEFAULT_PROFILE
     if source == "合成 SSH 演示":
         path = ROOT / "data/demo/ssh_investigation.jsonl"
         data, name = path.read_bytes(), path.name
         st.info("演示日志全部为合成数据，IP 使用文档保留地址，包含同 IP 不同账号/主机的干扰事件。")
     else:
+        profile_name = st.selectbox("日志类型", options=list(PROFILES),
+                                    index=list(PROFILES).index(DEFAULT_PROFILE.name),
+                                    format_func=lambda name: PROFILES[name].label,
+                                    key="agent_log_profile")
+        profile = PROFILES[profile_name]
         upload = st.file_uploader("上传 UTF-8 日志（最多 20 MiB / 100000 条）", type=["log", "txt", "jsonl", "json", "csv"], key="agent_upload")
         if upload is None:
             return
         data, name = upload.getvalue(), upload.name
     try:
-        store = EventStore.from_bytes(data, name)
+        store = EventStore.from_bytes(data, name, profile=profile)
     except (ValueError, UnicodeError, KeyError) as exc:
         st.error(f"无法读取日志：{type(exc).__name__}。请检查格式、大小以及 message 字段。")
         return
-    fingerprint = hashlib.sha256(data + name.encode()).hexdigest()
+    fingerprint = (name, profile.name, hashlib.sha256(data).hexdigest())
     if st.session_state.get("agent_input_hash") != fingerprint:
         st.session_state.pop("agent_result", None)
         st.session_state["agent_input_hash"] = fingerprint
@@ -51,7 +58,8 @@ def render_agent_workbench():
         st.dataframe([e.to_dict() for e in store.events[:100]], use_container_width=True)
         st.caption("预览最多 100 条；调查工具查询完整输入。")
     with st.form("agent_investigation_form"):
-        goal = st.text_area("调查目标", "检查是否存在 SSH 暴力破解，以及是否出现后续成功登录和账户活动。", max_chars=2000)
+        goal = st.text_area("调查目标", f"检查{profile.label}中是否有集中认证失败、后续成功登录和账户活动。",
+                            max_chars=2000, key=f"agent_goal_{profile.name}")
         mode = st.selectbox("运行方式", ["完整链路演示（模拟 LLM，无需密钥）", "规则调查（不调用 LLM）", "LLM Agent（自主调查 + 综合研判）"])
         st.caption("LLM 模式会将调查目标及工具返回的部分日志发送到配置的模型服务；密钥只从本地环境读取。")
         col1, col2 = st.columns(2)

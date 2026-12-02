@@ -155,8 +155,8 @@ class RulePlanner:
                                          "note": "上下文未发现特权命令或账户变更",
                                          "rationale": "已查上下文没有提权迹象"}
         if not any(t["tool"] == "retrieve_cases" for t in actions):
-            return "retrieve_cases", {"query": "SSH brute force failed password accepted sudo", "top_k": 3,
-                                          "rationale": "检索相似案例，仅作解释参考。"}
+            return "retrieve_cases", {"query": self.profile.completion_query, "top_k": 3,
+                                      "rationale": "检索相似案例，仅作解释参考。"}
         if not any(t["tool"] == "build_timeline" for t in actions):
             return "build_timeline", {"rationale": "汇总已查证据，准备结束。"}
         return "finish_investigation", {}

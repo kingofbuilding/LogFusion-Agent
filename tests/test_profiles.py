@@ -64,6 +64,8 @@ def test_agent_produces_findings_on_a_non_ssh_dialect():
     assert "success_after_failures" in kinds
     assert result.findings[0].evidence_ids                      # citations still resolve
     assert any(AUTH_GENERIC.label in note for note in result.limitations)
+    queries = [step["arguments"]["query"] for step in result.trace if step["tool"] == "retrieve_cases"]
+    assert queries == [AUTH_GENERIC.completion_query]
     # The planner was re-rendered for this dialect instead of the SSH one.
     assert result.mode == "rule_playbook"
 
