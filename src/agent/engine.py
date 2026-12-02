@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import time
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from .budget import InvestigationBudget
 from .events import EventStore, parse_time
 from .judgment import JudgmentValidationError
 from .planner import RulePlanner
@@ -26,6 +26,21 @@ WRAP_UP_TURNS = 2
 # means the remaining budget would be spent on the same empty query shape, so wrap-up starts early.
 EMPTY_RESULT_HINT_AT = 2
 EMPTY_RESULT_WRAP_AT = 3
+
+
+def _next_step(trace):
+    return max((item.get("step", 0) for item in trace), default=0) + 1
+
+
+def _action_count(trace):
+    annotations = ("wrap_up", "plan", "gate", "hint", "recon")
+    return sum(item.get("stage") not in annotations for item in trace)
+
+
+def _record(trace, entry, on_step):
+    trace.append(entry)
+    if on_step:
+        on_step(entry)
 
 
 def is_empty_observation(result) -> bool:
@@ -434,6 +449,99 @@ class InvestigationAgent:
                 missing.append(key)
         return missing
 
+    def _execute_tool(self, step, name, arguments, rationale, plan):
+        """Run one chosen tool and apply a successful hypothesis update to the current plan."""
+        entry = {"step": step, "tool": name, "arguments": arguments}
+        if rationale:
+            entry["rationale"] = rationale
+        try:
+            entry["result"] = self.tools.call(name, arguments)
+        except ToolArgumentError as exc:
+            entry.update(error="ToolArgumentError", result={"error": str(exc), "type": "ToolArgumentError",
+                         "retry_guidance": "Correct arguments using the schema; do not repeat the invalid call."})
+        except Exception as exc:
+            entry.update(error=type(exc).__name__, result={"error": "Tool failed or arguments invalid", "type": type(exc).__name__})
+        if name == "update_hypothesis" and not entry.get("error"):
+            updated = entry["result"]
+            target = next((item for item in plan if item["id"] == updated.get("hypothesis_id")), None)
+            if target is None:
+                entry.update(error="UnknownHypothesis",
+                             result={"error": "未知的假设 ID；请只更新计划中列出的假设。", "type": "UnknownHypothesis"})
+            else:
+                target["status"] = updated["status"]
+                target["note"] = updated.get("note", "")
+                target["updated_at_step"] = step
+        return entry
+
+    def _complete_judgment(self, goal, findings, trace, status, reason, budget, cancelled, on_step):
+        """Retrieve missing references and publish or discard the review within the remaining budget."""
+        if not self.reviewer:
+            return status, reason, {"status": "not_requested"}
+        if status not in ("completed", "completed_partial"):
+            return status, reason, {"status": "skipped", "reason": "investigation_incomplete"}
+        stopped = budget.completion_stop(
+            self.planner.tokens_used + self.reviewer.tokens_used, _action_count(trace), cancelled)
+        if not stopped and not any(t["tool"] == "retrieve_cases" and not t.get("error") for t in trace):
+            entry = {"step": _next_step(trace), "tool": "retrieve_cases",
+                     "arguments": {"query": self.store.profile.completion_query, "top_k": 3},
+                     "stage": "agent_completion"}
+            try:
+                entry["result"] = self.tools.call(entry["tool"], entry["arguments"])
+            except Exception as exc:
+                entry.update(error=type(exc).__name__, result={"error": "Reference retrieval failed"})
+            _record(trace, entry, on_step)
+            if entry.get("error"):
+                return "error", "completion_retrieval_failed", {"status": "skipped", "reason": "completion_retrieval_failed"}
+
+        feedback = ""
+        for attempt in range(2):
+            stopped = budget.completion_stop(
+                self.planner.tokens_used + self.reviewer.tokens_used, _action_count(trace), cancelled)
+            if stopped:
+                status = "cancelled" if stopped == "user_cancelled" else "limited"
+                reason = stopped
+                judgment = {"status": "skipped", "reason": stopped}
+                break
+            entry = {"step": _next_step(trace), "tool": "synthesize_judgment",
+                     "arguments": {"attempt": attempt + 1}, "stage": "agent_completion"}
+            try:
+                profile = self.store.profile
+                semantic = {profile.failure_type, profile.success_type, *profile.escalation_types}
+                judgment = self.reviewer.synthesize(
+                    goal, self.tools.evidence, self.tools.case_references, findings, self.store.coverage(),
+                    timeout=max(.1, min(20, budget.max_seconds - budget.elapsed())),
+                    output_tokens=min(2400, self.max_tokens - self.planner.tokens_used - self.reviewer.tokens_used),
+                    feedback=feedback, semantic_types=semantic)
+                # In-flight calls may exceed a soft budget; never publish their result as completed.
+                stopped = ""
+                if self.planner.tokens_used + self.reviewer.tokens_used >= self.max_tokens:
+                    stopped = "token_budget"
+                elif budget.time_expired():
+                    stopped = "time_budget"
+                elif cancelled and cancelled():
+                    stopped = "user_cancelled"
+                if stopped:
+                    status = "cancelled" if stopped == "user_cancelled" else "limited"
+                    reason = stopped
+                    judgment = {"status": "discarded", "reason": stopped}
+                entry["result"] = {"status": judgment["status"],
+                                   "validation": judgment.get("validation", "not_published")}
+            except JudgmentValidationError as exc:
+                feedback = str(exc)
+                entry.update(error="JudgmentValidationError", result={"error": feedback})
+                judgment = {"status": "rejected", "reason": feedback}
+            except Exception as exc:
+                entry.update(error=type(exc).__name__, result={"error": "Model synthesis failed"})
+                judgment = {"status": "failed", "reason": "model_error:" + type(exc).__name__}
+            _record(trace, entry, on_step)
+            if judgment["status"] != "rejected":
+                break
+        if judgment["status"] in ("rejected", "failed"):
+            # The investigation itself completed; only the model's synthesis was withheld.
+            # Publish rules and evidence, and mark the run as partial rather than failed.
+            status, reason = "completed_partial", "judgment_" + judgment["status"]
+        return status, reason, judgment
+
     def run(self, goal: str, on_step=None, cancelled=None):
         if not goal.strip() or len(goal) > 2000:
             raise ValueError("调查目标须为 1..2000 字符")
@@ -466,18 +574,8 @@ class InvestigationAgent:
         if plan:
             trace.append({"step": 0, "tool": "plan", "arguments": {}, "stage": "plan",
                           "result": {"hypotheses": plan}})
-        started = time.monotonic()
+        budget = InvestigationBudget(self.max_steps, self.max_seconds, self.max_tokens)
         status, reason = "limited", "max_steps"
-        # Reserve budget for the completion stages (case retrieval + synthesis) so an investigation
-        # always ends with a report instead of dying as soon as the tool loop runs out of budget.
-        reserve_tokens = min(30_000, self.max_tokens // 3)
-        tool_token_limit = self.max_tokens - reserve_tokens
-        reserve_steps = 2 if self.max_steps >= 6 else 0
-        tool_step_limit = self.max_steps - reserve_steps
-        # Wrap-up must start at least one model call before the tool-token hard limit. A fixed
-        # percentage of the budget cannot guarantee that: a single turn can cost more than the gap,
-        # so wrap-up would be entered and skipped in the same iteration. Reserve ~1.5 observed turns.
-        wrap_up_steps = max(1, tool_step_limit - 2)
         repeated_calls = 0
         empty_streak = 0
         wrap_up = False
@@ -488,28 +586,15 @@ class InvestigationAgent:
         hinted_clusters: set[tuple[str, str, str]] = set()
         unresolved_gaps: list[str] = []
 
-        def next_step():
-            return max((item.get("step", 0) for item in trace), default=0) + 1
-
-        def actions_done():
-            return sum(1 for item in trace if item.get("stage") not in ("wrap_up", "plan", "gate", "hint", "recon"))
-
         for step in range(1, self.max_steps + 1):
             if cancelled and cancelled():
                 status, reason = "cancelled", "user_cancelled"
                 break
-            if time.monotonic() - started >= self.max_seconds:
+            if budget.time_expired():
                 reason = "time_budget"
                 break
-            # Reserve the cost of the next call (plus half a turn of slack) so wrap-up always gets
-            # at least one turn before the tool-token hard limit. Never reserve more than half the
-            # tool budget, otherwise a deliberately tiny budget would start in wrap-up.
-            turns_done = max(1, sum(1 for item in trace
-                                    if item.get("stage") not in ("plan", "gate", "wrap_up", "hint", "recon")))
-            wrap_up_headroom = min(max(1_200, int(self.planner.tokens_used / turns_done * 1.5)),
-                                   tool_token_limit // 2)
-            if not wrap_up and (self.planner.tokens_used >= tool_token_limit - wrap_up_headroom
-                                or actions_done() >= wrap_up_steps
+            actions = _action_count(trace)
+            if not wrap_up and (budget.should_wrap_up(self.planner.tokens_used, actions)
                                 or empty_streak >= EMPTY_RESULT_WRAP_AT):
                 wrap_up = True
                 why = ("连续空结果，继续同一查询形状只会重复付费" if empty_streak >= EMPTY_RESULT_WRAP_AT
@@ -519,9 +604,7 @@ class InvestigationAgent:
                                      "notice": f"{why}：停止探索。本轮先用 update_hypothesis 收束假设，"
                                                "可再用 build_timeline 整理证据，随后必须调用 "
                                                f"finish_investigation；{WRAP_UP_TURNS} 轮后强制收口。"}}
-                trace.append(notice)
-                if on_step:
-                    on_step(notice)
+                _record(trace, notice, on_step)
             if wrap_up:
                 wrap_up_turns += 1
                 if wrap_up_turns > WRAP_UP_TURNS:
@@ -533,9 +616,7 @@ class InvestigationAgent:
                 wrap_up_final = wrap_up_turns >= WRAP_UP_TURNS
             # Wrap-up may spend part of the completion reserve, but never all of it: the closing
             # judgment still needs room, and a runaway planner must not eat the whole budget.
-            token_limit = (min(self.max_tokens, tool_token_limit + reserve_tokens // 2)
-                           if wrap_up else tool_token_limit)
-            if self.planner.tokens_used >= token_limit or (not wrap_up and actions_done() >= tool_step_limit):
+            if budget.evidence_exhausted(self.planner.tokens_used, actions, wrap_up):
                 # Stop gathering and keep the reserved budget for completion. Wrap-up turns are funded
                 # by that reserve; only the absolute max_tokens cap can cut them short.
                 status, reason = ("completed_partial" if wrap_up else "completed"), "evidence_budget"
@@ -560,15 +641,13 @@ class InvestigationAgent:
                     ignored = {"step": step, "tool": "wrap_up", "arguments": {}, "stage": "wrap_up",
                                "result": {"mode": "terminal", "ignored_tool_call": name,
                                           "notice": "终局只接受 finish_investigation；已忽略该调用并按结束处理。"}}
-                    trace.append(ignored)
-                    if on_step:
-                        on_step(ignored)
+                    _record(trace, ignored, on_step)
                     name, arguments = "finish_investigation", {}
                 # Check after an in-flight model call, before executing its requested tool.
                 if self.planner.tokens_used >= self.max_tokens:
                     reason = "token_budget"
                     break
-                if time.monotonic() - started >= self.max_seconds:
+                if budget.time_expired():
                     reason = "time_budget"
                     break
                 if name == "finish_investigation":
@@ -589,9 +668,7 @@ class InvestigationAgent:
                                                         if wrap_up else
                                                         "结束前请补齐以下检查；若确实无法检查，请说明原因后再结束。"),
                                              "type": "CompletenessGate"}}
-                        trace.append(notice)
-                        if on_step:
-                            on_step(notice)
+                        _record(trace, notice, on_step)
                         if wrap_up:
                             unresolved_gaps = gaps
                             status, reason = "completed_partial", "gate_unresolved"
@@ -605,9 +682,7 @@ class InvestigationAgent:
                             "stage": "wrap_up",
                             "result": {"error": "收尾模式：探索类工具已关闭，请用 build_timeline 整理证据或 finish_investigation 结束。",
                                        "type": "WrapUpRestricted"}}
-                    trace.append(hint)
-                    if on_step:
-                        on_step(hint)
+                    _record(trace, hint, on_step)
                     if wrap_up_restricted >= 2:
                         status, reason = "completed_partial", "evidence_budget"
                         break
@@ -621,9 +696,7 @@ class InvestigationAgent:
                             "result": {"error": "This exact tool call already ran; its result is in the "
                                                 "conversation. Choose a different tool or finish_investigation.",
                                        "type": "RepeatedCall"}}
-                    trace.append(hint)
-                    if on_step:
-                        on_step(hint)
+                    _record(trace, hint, on_step)
                     if repeated_calls >= 2:
                         status, reason = "completed_partial", "evidence_budget"
                         break
@@ -636,29 +709,8 @@ class InvestigationAgent:
                 status = "completed_partial" if trace else "error"
                 reason = "planner_error:" + type(exc).__name__
                 break
-            entry = {"step": step, "tool": name, "arguments": arguments}
-            if rationale:
-                entry["rationale"] = rationale
-            try:
-                entry["result"] = self.tools.call(name, arguments)
-            except ToolArgumentError as exc:
-                entry.update(error="ToolArgumentError", result={"error": str(exc), "type": "ToolArgumentError",
-                             "retry_guidance": "Correct arguments using the schema; do not repeat the invalid call."})
-            except Exception as exc:
-                entry.update(error=type(exc).__name__, result={"error": "Tool failed or arguments invalid", "type": type(exc).__name__})
-            if name == "update_hypothesis" and not entry.get("error"):
-                updated = entry["result"]
-                target = next((item for item in plan if item["id"] == updated.get("hypothesis_id")), None)
-                if target is None:
-                    entry.update(error="UnknownHypothesis",
-                                 result={"error": "未知的假设 ID；请只更新计划中列出的假设。", "type": "UnknownHypothesis"})
-                else:
-                    target["status"] = updated["status"]
-                    target["note"] = updated.get("note", "")
-                    target["updated_at_step"] = step
-            trace.append(entry)
-            if on_step:
-                on_step(entry)
+            entry = self._execute_tool(step, name, arguments, rationale, plan)
+            _record(trace, entry, on_step)
             # Empty observations are not free: each one is resent on every later turn. Two in a row
             # usually means the filter is wrong, so the planner is redirected before a third attempt.
             if entry.get("error"):
@@ -666,32 +718,28 @@ class InvestigationAgent:
             elif is_empty_observation(entry.get("result")):
                 empty_streak += 1
                 if empty_streak == EMPTY_RESULT_HINT_AT:
-                    hint = {"step": next_step(), "tool": "empty_result", "arguments": {},
+                    hint = {"step": _next_step(trace), "tool": "empty_result", "arguments": {},
                             "stage": "hint", "control": "EmptyResultHint",
                             "result": {"streak": empty_streak,
                                        "notice": f"连续 {empty_streak} 次没有取到任何记录。不要沿同一条件放宽时间或加大 limit，"
                                                  "换一个维度：另一实体、另一 event_type，或用 get_event_context 核对此前"
                                                  "已返回的事件 ID；也可以直接 build_timeline 整理已有证据。"}}
-                    trace.append(hint)
-                    if on_step:
-                        on_step(hint)
+                    _record(trace, hint, on_step)
             else:
                 empty_streak = 0
             # Pull completeness checks forward: once a failure cluster is observed, the planner is
             # told to search that entity's follow-up logins now, not at finish time when the budget
             # is gone. Each entity is nudged once.
-            if name == "aggregate_events" and not entry.get("error") and self.planner.tokens_used < tool_token_limit * 0.6:
+            if name == "aggregate_events" and not entry.get("error") and self.planner.tokens_used < budget.tool_tokens * 0.6:
                 cluster_keys = self._unsearched_clusters(trace, hinted_clusters)
                 if cluster_keys:
                     hinted_clusters.update(cluster_keys)
-                    hint = {"step": next_step(), "tool": "required_action", "arguments": {},
+                    hint = {"step": _next_step(trace), "tool": "required_action", "arguments": {},
                             "stage": "hint", "control": "RequiredAction",
                             "result": {"clusters": [f"{ip}/{user}@{host}" for ip, user, host in cluster_keys],
                                        "notice": "发现失败簇后先查询同实体、同主机的后继成功登录，再继续其他线索；"
                                                  "这是完整性检查要求，不是新发现。"}}
-                    trace.append(hint)
-                    if on_step:
-                        on_step(hint)
+                    _record(trace, hint, on_step)
             if sum(bool(t.get("error")) for t in trace) >= 3:
                 # Repeated tool failures should degrade to a partial report, not kill the run.
                 status, reason = "completed", "evidence_budget"
@@ -707,98 +755,17 @@ class InvestigationAgent:
                 gate_triggers += 1
                 if status == "completed":
                     status = "completed_partial"
-                notice = {"step": next_step(), "tool": "completeness_gate", "arguments": {},
+                notice = {"step": _next_step(trace), "tool": "completeness_gate", "arguments": {},
                           "stage": "gate", "control": "CompletenessGate", "terminal": True,
                           "result": {"missing": unresolved_gaps, "terminal": True,
                                      "notice": "终局审计：调查在预算内结束，仍有未覆盖项；已写入报告限制。",
                                      "type": "CompletenessGate"}}
-                trace.append(notice)
-                if on_step:
-                    on_step(notice)
+                _record(trace, notice, on_step)
         findings = grounded_findings(self.tools)
-        judgment = {"status": "not_requested"}
-        if self.reviewer:
-            judgment = {"status": "skipped", "reason": "investigation_incomplete"}
-
-            def budget_reason():
-                if cancelled and cancelled():
-                    return "user_cancelled"
-                if time.monotonic() - started >= self.max_seconds:
-                    return "time_budget"
-                if self.planner.tokens_used + self.reviewer.tokens_used >= self.max_tokens:
-                    return "token_budget"
-                if len(trace) >= self.max_steps and actions_done() >= self.max_steps:
-                    return "max_steps"
-                return ""
-
-            # The Agent owns the entire completion pipeline, including reference retrieval and synthesis.
-            # A planner finishing early cannot publish a report without running these stages.
-            if status in ("completed", "completed_partial"):
-                stopped = budget_reason()
-                if not stopped and not any(t["tool"] == "retrieve_cases" and not t.get("error") for t in trace):
-                    entry = {"step": next_step(), "tool": "retrieve_cases",
-                             "arguments": {"query": self.store.profile.completion_query, "top_k": 3},
-                             "stage": "agent_completion"}
-                    try:
-                        entry["result"] = self.tools.call(entry["tool"], entry["arguments"])
-                    except Exception as exc:
-                        entry.update(error=type(exc).__name__, result={"error": "Reference retrieval failed"})
-                    trace.append(entry)
-                    if on_step:
-                        on_step(entry)
-                    if entry.get("error"):
-                        status, reason = "error", "completion_retrieval_failed"
-                        judgment = {"status": "skipped", "reason": reason}
-                if status in ("completed", "completed_partial"):
-                    feedback = ""
-                    for attempt in range(2):
-                        stopped = budget_reason()
-                        if stopped:
-                            status = "cancelled" if stopped == "user_cancelled" else "limited"
-                            reason = stopped
-                            judgment = {"status": "skipped", "reason": stopped}
-                            break
-                        entry = {"step": next_step(), "tool": "synthesize_judgment",
-                                 "arguments": {"attempt": attempt + 1}, "stage": "agent_completion"}
-                        try:
-                            profile = self.store.profile
-                            semantic = {profile.failure_type, profile.success_type, *profile.escalation_types}
-                            judgment = self.reviewer.synthesize(
-                                goal, self.tools.evidence, self.tools.case_references, findings, self.store.coverage(),
-                                timeout=max(.1, min(20, self.max_seconds - (time.monotonic() - started))),
-                                output_tokens=min(2400, self.max_tokens - self.planner.tokens_used - self.reviewer.tokens_used),
-                                feedback=feedback, semantic_types=semantic)
-                            # In-flight calls may exceed a soft budget; never publish their result as completed.
-                            stopped = ""
-                            if self.planner.tokens_used + self.reviewer.tokens_used >= self.max_tokens:
-                                stopped = "token_budget"
-                            elif time.monotonic() - started >= self.max_seconds:
-                                stopped = "time_budget"
-                            elif cancelled and cancelled():
-                                stopped = "user_cancelled"
-                            if stopped:
-                                status = "cancelled" if stopped == "user_cancelled" else "limited"
-                                reason = stopped
-                                judgment = {"status": "discarded", "reason": stopped}
-                            entry["result"] = {"status": judgment["status"],
-                                               "validation": judgment.get("validation", "not_published")}
-                        except JudgmentValidationError as exc:
-                            feedback = str(exc)
-                            entry.update(error="JudgmentValidationError", result={"error": feedback})
-                            judgment = {"status": "rejected", "reason": feedback}
-                        except Exception as exc:
-                            entry.update(error=type(exc).__name__, result={"error": "Model synthesis failed"})
-                            judgment = {"status": "failed", "reason": "model_error:" + type(exc).__name__}
-                        trace.append(entry)
-                        if on_step:
-                            on_step(entry)
-                        if judgment["status"] != "rejected":
-                            break
-                    if judgment["status"] in ("rejected", "failed"):
-                        # The investigation itself completed; only the model's synthesis was withheld.
-                        # Publish rules and evidence, and mark the run as partial rather than failed.
-                        status, reason = "completed_partial", "judgment_" + judgment["status"]
+        status, reason, judgment = self._complete_judgment(
+            goal, findings, trace, status, reason, budget, cancelled, on_step)
         coverage = self.store.coverage()
+        coverage["log_profile"] = self.store.profile.name
         coverage["input_sha256"] = hashlib.sha256(json.dumps([e.to_dict() for e in self.store.events],
                                                               sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         limitations = [f"第一版仅对{self.store.profile.label}的集中认证失败、后续成功登录、账户上下文，"
@@ -842,7 +809,7 @@ class InvestigationAgent:
         return InvestigationResult("INV-" + uuid4().hex[:12], goal, self.planner.mode, status, reason,
                                     coverage, findings, list(self.tools.evidence.values()),
                                     list(self.tools.case_references.values()), trace, limitations,
-                                    round(time.monotonic() - started, 3),
+                                    round(budget.elapsed(), 3),
                                     self.planner.tokens_used + (self.reviewer.tokens_used if self.reviewer else 0),
                                     judgment=judgment, plan=plan, gate_triggers=gate_triggers,
                                     tokens_cached=int(getattr(self.planner, "cached_tokens", 0) or 0),
